@@ -1,6 +1,7 @@
 #include "neko/bsh/quadtree.h"
 
 #include <cassert>
+#include <span>
 
 #include "neko/core/profile.h"
 
@@ -63,109 +64,144 @@ void QuadTree::SetWorldAabb(const Aabbf& world_aabb) {
   nodes_[kRoot].aabb = world_aabb;
 }
 
+// The functions below keep the tables, the limits and the nodes' links in
+// locals: without type-based alias analysis (clang-cl, cl), every store
+// (an entry's link, a node's count, a pair) and every call would make the
+// compiler reload them. nodes_ never grows after the constructor, and
+// entries_ only in Insert, before the walk, so the spans stay valid.
+
 void QuadTree::InsertEntry(Index entry, Index node, std::size_t depth) {
-  const auto& quad_node = nodes_[node];
-  if (quad_node.IsLeaf()) {
-    if (depth < max_depth_ && quad_node.entry_count >= max_size_ &&
-        used_nodes_ + 4 <= nodes_.size()) {
-      Split(node, depth);
-      InsertEntry(entry, node, depth);
-    } else {
-      PushEntry(entry, node);
+  const std::span<QuadNode> nodes{nodes_};
+  const std::span<Entry> entries{entries_};
+  const std::size_t max_depth = max_depth_;
+  const std::size_t max_size = max_size_;
+  // Split moves other entries, never this one's box
+  const Aabbf aabb = entries[entry].collider_aabb.aabb;
+  // The walk down the tree, one node at a time
+  while (true) {
+    const QuadNode& quad_node = nodes[node];
+    if (quad_node.IsLeaf()) {
+      if (depth < max_depth && quad_node.entry_count >= max_size &&
+          used_nodes_ + 4 <= nodes.size()) {
+        // The node has children now: insert into it again
+        Split(node, depth);
+        continue;
+      }
+      PushEntry(nodes, entries, entry, node);
+      return;
     }
-    return;
-  }
-  // Go down only when a single child overlaps the collider, otherwise it stays
-  // in this node
-  const auto& aabb = entries_[entry].collider_aabb.aabb;
-  Index target = QuadNode::kNone;
-  int overlap_count = 0;
-  for (Index child = quad_node.first_child; child < quad_node.first_child + 4;
-       ++child) {
-    if (Intersect(aabb, nodes_[child].aabb)) {
-      ++overlap_count;
-      target = child;
+    // Go down only when a single child overlaps the collider, otherwise it
+    // stays in this node
+    const Index first_child = quad_node.first_child;
+    Index target = QuadNode::kNone;
+    int overlap_count = 0;
+    for (Index child = first_child; child < first_child + 4; ++child) {
+      if (Intersect(aabb, nodes[child].aabb)) {
+        ++overlap_count;
+        target = child;
+      }
     }
-  }
-  if (overlap_count == 1) {
-    InsertEntry(entry, target, depth + 1);
-  } else {
-    PushEntry(entry, node);
+    if (overlap_count != 1) {
+      PushEntry(nodes, entries, entry, node);
+      return;
+    }
+    node = target;
+    ++depth;
   }
 }
 
-void QuadTree::PushEntry(Index entry, Index node) {
-  auto& quad_node = nodes_[node];
-  entries_[entry].next = quad_node.first_entry;
+void QuadTree::PushEntry(std::span<QuadNode> nodes, std::span<Entry> entries,
+                         Index entry, Index node) {
+  // The node's head read before the stores, which would reload it
+  auto& quad_node = nodes[node];
+  auto& pushed = entries[entry];
+  const Index first_entry = quad_node.first_entry;
   quad_node.first_entry = entry;
   ++quad_node.entry_count;
+  pushed.next = first_entry;
 }
 
 void QuadTree::Split(Index node, std::size_t depth) {
+  const std::span<QuadNode> nodes{nodes_};
+  const std::span<const Entry> entries{entries_};
+  // The node read before the stores below, which would reload it
+  const Aabbf node_aabb = nodes[node].aabb;
+  auto entry = nodes[node].first_entry;
   const std::size_t first_child = used_nodes_;
-  used_nodes_ += 4;
+  used_nodes_ = first_child + 4;
   // Exact quadrants: no gap between children because of rounding
-  const auto min_bound = nodes_[node].aabb.min_bound();
-  const auto max_bound = nodes_[node].aabb.max_bound();
-  const auto center = nodes_[node].aabb.GetCenter();
-  nodes_[first_child] = QuadNode{{min_bound, center}};
-  nodes_[first_child + 1] =
+  const auto min_bound = node_aabb.min_bound();
+  const auto max_bound = node_aabb.max_bound();
+  const auto center = node_aabb.GetCenter();
+  nodes[first_child] = QuadNode{{min_bound, center}};
+  nodes[first_child + 1] =
       QuadNode{{{center.x(), min_bound.y()}, {max_bound.x(), center.y()}}};
-  nodes_[first_child + 2] =
+  nodes[first_child + 2] =
       QuadNode{{{min_bound.x(), center.y()}, {center.x(), max_bound.y()}}};
-  nodes_[first_child + 3] = QuadNode{{center, max_bound}};
+  nodes[first_child + 3] = QuadNode{{center, max_bound}};
 
-  auto entry = nodes_[node].first_entry;
-  nodes_[node].first_child = static_cast<Index>(first_child);
-  nodes_[node].first_entry = QuadNode::kNone;
-  nodes_[node].entry_count = 0;
+  nodes[node].first_child = static_cast<Index>(first_child);
+  nodes[node].first_entry = QuadNode::kNone;
+  nodes[node].entry_count = 0;
   while (entry != QuadNode::kNone) {
-    const auto next = entries_[entry].next;
+    const auto next = entries[entry].next;
     InsertEntry(entry, node, depth);
     entry = next;
   }
 }
 
 void QuadTree::AddPairs(Index node) {
-  const auto& quad_node = nodes_[node];
-  for (auto entry = quad_node.first_entry; entry != QuadNode::kNone;
-       entry = entries_[entry].next) {
-    for (auto other = entries_[entry].next; other != QuadNode::kNone;
-         other = entries_[other].next) {
-      AddPair(entry, other);
+  const std::span<const Entry> entries{entries_};
+  const QuadNode& quad_node = nodes_[node];
+  const Index first_entry = quad_node.first_entry;
+  const Index first_child = quad_node.first_child;
+  const bool is_leaf = quad_node.IsLeaf();
+  for (auto entry = first_entry; entry != QuadNode::kNone;
+       entry = entries[entry].next) {
+    const ColliderAabb collider_aabb = entries[entry].collider_aabb;
+    // The next link read before AddPair's store, which would reload it
+    for (auto other = entries[entry].next; other != QuadNode::kNone;) {
+      const Entry& other_entry = entries[other];
+      other = other_entry.next;
+      AddPair(collider_aabb, other_entry.collider_aabb);
     }
-    if (!quad_node.IsLeaf()) {
-      for (Index child = quad_node.first_child;
-           child < quad_node.first_child + 4; ++child) {
-        AddPairsWithSubtree(entry, child);
+    // The table's entry, not the local: passing the local's address would
+    // keep it in memory, reloaded after every pair
+    if (!is_leaf) {
+      for (Index child = first_child; child < first_child + 4; ++child) {
+        AddPairsWithSubtree(entries[entry].collider_aabb, child);
       }
     }
   }
-  if (!quad_node.IsLeaf()) {
-    for (Index child = quad_node.first_child; child < quad_node.first_child + 4;
-         ++child) {
+  if (!is_leaf) {
+    for (Index child = first_child; child < first_child + 4; ++child) {
       AddPairs(child);
     }
   }
 }
 
-void QuadTree::AddPairsWithSubtree(Index entry, Index node) {
-  const auto& quad_node = nodes_[node];
-  for (auto other = quad_node.first_entry; other != QuadNode::kNone;
-       other = entries_[other].next) {
-    AddPair(entry, other);
+void QuadTree::AddPairsWithSubtree(const ColliderAabb& collider_aabb,
+                                   Index node) {
+  const std::span<const Entry> entries{entries_};
+  // A copy for the pairs, the reference for the recursion (as in AddPairs)
+  const ColliderAabb first = collider_aabb;
+  const QuadNode& quad_node = nodes_[node];
+  const Index first_entry = quad_node.first_entry;
+  const Index first_child = quad_node.first_child;
+  for (auto other = first_entry; other != QuadNode::kNone;) {
+    const Entry& other_entry = entries[other];
+    other = other_entry.next;
+    AddPair(first, other_entry.collider_aabb);
   }
-  if (!quad_node.IsLeaf()) {
-    for (Index child = quad_node.first_child; child < quad_node.first_child + 4;
-         ++child) {
-      AddPairsWithSubtree(entry, child);
+  if (first_child != QuadNode::kNone) {
+    for (Index child = first_child; child < first_child + 4; ++child) {
+      AddPairsWithSubtree(collider_aabb, child);
     }
   }
 }
 
-void QuadTree::AddPair(Index entry1, Index entry2) {
-  const auto& collider_aabb1 = entries_[entry1].collider_aabb;
-  const auto& collider_aabb2 = entries_[entry2].collider_aabb;
+void QuadTree::AddPair(const ColliderAabb& collider_aabb1,
+                       const ColliderAabb& collider_aabb2) {
   if (!Intersect(collider_aabb1.aabb, collider_aabb2.aabb)) {
     return;
   }

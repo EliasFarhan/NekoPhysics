@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <limits>
+#include <span>
 
 #include "neko/bsh/bsh.h"
 #include "neko/core/allocator.h"
@@ -147,11 +148,15 @@ class QuadTree final : public BoundingSurfaceHierarchy {
   };
 
   void InsertEntry(Index entry, Index node, std::size_t depth);
-  void PushEntry(Index entry, Index node);
+  // Links the entry at the head of the node's list (in the tables nodes and
+  // entries)
+  static void PushEntry(std::span<QuadNode> nodes, std::span<Entry> entries,
+                        Index entry, Index node);
   void Split(Index node, std::size_t depth);
   void AddPairs(Index node);
-  void AddPairsWithSubtree(Index entry, Index node);
-  void AddPair(Index entry1, Index entry2);
+  void AddPairsWithSubtree(const ColliderAabb& collider_aabb, Index node);
+  void AddPair(const ColliderAabb& collider_aabb1,
+               const ColliderAabb& collider_aabb2);
 
   std::size_t max_colliders_;
   std::size_t max_pairs_;
