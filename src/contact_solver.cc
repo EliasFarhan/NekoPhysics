@@ -28,10 +28,15 @@ Vec2f PointVelocity(const Body& body, Vec2f r) {
   return body.velocity + r.Perpendicular2() * body.angular_velocity;
 }
 
+Vec2f RelativeVelocity(const Body& body1, const Body& body2,
+                       const internal::ContactPointScratch& point) {
+  return PointVelocity(body1, point.r1) - PointVelocity(body2, point.r2);
+}
+
 Vec2f RelativeVelocity(const Contact& contact,
                        const internal::ContactPointScratch& point) {
-  return PointVelocity(*contact.bodies[0].body, point.r1) -
-         PointVelocity(*contact.bodies[1].body, point.r2);
+  return RelativeVelocity(*contact.bodies[0].body, *contact.bodies[1].body,
+                          point);
 }
 
 Scalar NormalVelocity(const Contact& contact,
@@ -55,17 +60,24 @@ Scalar EffectiveMass(Scalar inverse_mass_sum, Scalar inverse_inertia1,
 }
 
 // Applies an impulse at the point: +impulse to body 1, -impulse to body 2
-NEKO_HOT void ApplyImpulse(Contact& contact,
+NEKO_HOT void ApplyImpulse(Body& body1, Body& body2,
                            const internal::ContactPointScratch& point,
                            Vec2f impulse) {
-  Body& body1 = *contact.bodies[0].body;
-  Body& body2 = *contact.bodies[1].body;
-  body1.velocity += impulse * point.inverse_mass1;
-  body1.angular_velocity +=
-      Vec2f::Cross(point.r1, impulse) * point.inverse_inertia1;
-  body2.velocity -= impulse * point.inverse_mass2;
-  body2.angular_velocity -=
-      Vec2f::Cross(point.r2, impulse) * point.inverse_inertia2;
+  // The changes first: the stores to body 1 would reload the point's fields
+  const Vec2f velocity1 = impulse * point.inverse_mass1;
+  const Scalar spin1 = Vec2f::Cross(point.r1, impulse) * point.inverse_inertia1;
+  const Vec2f velocity2 = impulse * point.inverse_mass2;
+  const Scalar spin2 = Vec2f::Cross(point.r2, impulse) * point.inverse_inertia2;
+  body1.velocity += velocity1;
+  body1.angular_velocity += spin1;
+  body2.velocity -= velocity2;
+  body2.angular_velocity -= spin2;
+}
+
+void ApplyImpulse(Contact& contact, const internal::ContactPointScratch& point,
+                  Vec2f impulse) {
+  ApplyImpulse(*contact.bodies[0].body, *contact.bodies[1].body, point,
+               impulse);
 }
 }  // namespace
 
@@ -149,29 +161,42 @@ NEKO_HOT void WarmStartContacts(std::span<Contact> contacts,
 
 NEKO_HOT void SolveContactPass(std::span<Contact> contacts,
                                std::span<const ContactPointScratch> scratch) {
-  for (std::size_t c = 0; c < contacts.size(); ++c) {
-    Contact& contact = contacts[c];
-    const Vec2f tangent = contact.contact_normal.Perpendicular();
-    for (std::uint8_t i = 0; i < contact.point_count; ++i) {
+  // The spans, the contact's fields and its bodies in locals: without
+  // type-based alias analysis (clang-cl, cl), ApplyImpulse's stores to the
+  // bodies would reload them for every point. In this loop only the bodies'
+  // velocities and the points' impulses change.
+  Contact* const contact_data = contacts.data();
+  const std::size_t contact_count = contacts.size();
+  const ContactPointScratch* const scratch_data = scratch.data();
+  for (std::size_t c = 0; c < contact_count; ++c) {
+    Contact& contact = contact_data[c];
+    Body& body1 = *contact.bodies[0].body;
+    Body& body2 = *contact.bodies[1].body;
+    const Vec2f normal = contact.contact_normal;
+    const Vec2f tangent = normal.Perpendicular();
+    const Scalar friction = contact.friction;
+    const std::uint8_t point_count = contact.point_count;
+    for (std::uint8_t i = 0; i < point_count; ++i) {
       ContactPoint& point = contact.points[i];
-      const ContactPointScratch& data = scratch[2 * c + i];
+      const ContactPointScratch& data = scratch_data[2 * c + i];
 
       // Friction first: stop the sliding, within the Coulomb limit of the
       // push accumulated so far
-      const Scalar max_friction = contact.friction * point.normal_impulse;
+      const Scalar max_friction = friction * point.normal_impulse;
       const Scalar tangent_change =
-          -Vec2f::Dot(RelativeVelocity(contact, data), tangent) *
+          -Vec2f::Dot(RelativeVelocity(body1, body2, data), tangent) *
           data.tangent_mass;
       const Scalar tangent_total = Clamp(point.tangent_impulse + tangent_change,
                                          -max_friction, max_friction);
       const Scalar friction_impulse = tangent_total - point.tangent_impulse;
       point.tangent_impulse = tangent_total;
       if (friction_impulse != Scalar{0}) {
-        ApplyImpulse(contact, data, tangent * friction_impulse);
+        ApplyImpulse(body1, body2, data, tangent * friction_impulse);
       }
 
       const Scalar change =
-          (data.target_velocity - NormalVelocity(contact, data)) *
+          (data.target_velocity -
+           Vec2f::Dot(RelativeVelocity(body1, body2, data), normal)) *
           data.normal_mass;
       // Clamp the total, not the change: a pass can take back part of an
       // earlier push, but the contact never pulls
@@ -179,7 +204,7 @@ NEKO_HOT void SolveContactPass(std::span<Contact> contacts,
       const Scalar impulse = total - point.normal_impulse;
       point.normal_impulse = total;
       if (impulse != Scalar{0}) {
-        ApplyImpulse(contact, data, contact.contact_normal * impulse);
+        ApplyImpulse(body1, body2, data, normal * impulse);
       }
     }
   }

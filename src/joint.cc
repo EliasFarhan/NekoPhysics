@@ -106,12 +106,17 @@ Scalar SeparationVelocity(const internal::JointScratch& joint) {
 NEKO_HOT void ApplyImpulse(const internal::JointScratch& joint, Vec2f impulse) {
   Body& body_a = *joint.body_a;
   Body& body_b = *joint.body_b;
-  body_a.velocity -= impulse * joint.inverse_mass_a;
-  body_a.angular_velocity -=
+  // The changes first: the stores to body A would reload the joint's fields
+  const Vec2f velocity_a = impulse * joint.inverse_mass_a;
+  const Scalar spin_a =
       Vec2f::Cross(joint.r_a, impulse) * joint.inverse_inertia_a;
-  body_b.velocity += impulse * joint.inverse_mass_b;
-  body_b.angular_velocity +=
+  const Vec2f velocity_b = impulse * joint.inverse_mass_b;
+  const Scalar spin_b =
       Vec2f::Cross(joint.r_b, impulse) * joint.inverse_inertia_b;
+  body_a.velocity -= velocity_a;
+  body_a.angular_velocity -= spin_a;
+  body_b.velocity += velocity_b;
+  body_b.angular_velocity += spin_b;
 }
 
 // The soft step coefficients of a joint frequency and damping ratio, the
@@ -253,12 +258,17 @@ NEKO_HOT void ApplyRevoluteImpulse(const internal::RevoluteJointScratch& joint,
                                    Vec2f impulse, Scalar axial) {
   Body& body_a = *joint.body_a;
   Body& body_b = *joint.body_b;
-  body_a.velocity -= impulse * joint.inverse_mass_a;
-  body_a.angular_velocity -=
+  // The changes first, as in ApplyImpulse
+  const Vec2f velocity_a = impulse * joint.inverse_mass_a;
+  const Scalar spin_a =
       (Vec2f::Cross(joint.r_a, impulse) + axial) * joint.inverse_inertia_a;
-  body_b.velocity += impulse * joint.inverse_mass_b;
-  body_b.angular_velocity +=
+  const Vec2f velocity_b = impulse * joint.inverse_mass_b;
+  const Scalar spin_b =
       (Vec2f::Cross(joint.r_b, impulse) + axial) * joint.inverse_inertia_b;
+  body_a.velocity -= velocity_a;
+  body_a.angular_velocity -= spin_a;
+  body_b.velocity += velocity_b;
+  body_b.angular_velocity += spin_b;
 }
 
 void ResetImpulses(RevoluteJoint& joint) {
@@ -524,14 +534,26 @@ NEKO_HOT void SolveConstraints(
     }
     internal::WarmStartContacts(contacts, contact_scratch);
   }
-  for (int pass = 0; pass < settings.velocity_iterations; ++pass) {
+  // The passes' spans and count in locals: the spans are passed by address
+  // (Win64), and without type-based alias analysis (clang-cl, cl) each
+  // pass's calls would reload them
+  const int velocity_iterations = settings.velocity_iterations;
+  const std::span<Contact> pass_contacts = contacts;
+  const std::span<internal::ContactPointScratch> pass_contact_scratch =
+      contact_scratch;
+  const std::span<DistanceJoint> pass_joints = joints;
+  const std::span<internal::JointScratch> pass_joint_scratch = joint_scratch;
+  const std::span<RevoluteJoint> pass_revolute_joints = revolute_joints;
+  const std::span<internal::RevoluteJointScratch> pass_revolute_scratch =
+      revolute_scratch;
+  for (int pass = 0; pass < velocity_iterations; ++pass) {
     if (has_joints) {
-      SolveJointPass(joints, joint_scratch);
+      SolveJointPass(pass_joints, pass_joint_scratch);
     }
     if (has_revolute_joints) {
-      SolveRevolutePass(revolute_joints, revolute_scratch);
+      SolveRevolutePass(pass_revolute_joints, pass_revolute_scratch);
     }
-    internal::SolveContactPass(contacts, contact_scratch);
+    internal::SolveContactPass(pass_contacts, pass_contact_scratch);
   }
 }
 }  // namespace internal
