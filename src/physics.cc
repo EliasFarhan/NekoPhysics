@@ -27,8 +27,8 @@ class Checksum {
       hash_ ^= (word >> shift) & 0xFFu;
       // hash_ * kPrime modulo 2^32, computed in 64 bits so that no unsigned
       // arithmetic wraps around (UBSan's unsigned-integer-overflow check)
-      hash_ = static_cast<std::uint32_t>(
-          (std::uint64_t{hash_} * kPrime) & 0xFFFFFFFFu);
+      hash_ = static_cast<std::uint32_t>((std::uint64_t{hash_} * kPrime) &
+                                         0xFFFFFFFFu);
     }
   }
   void Add(Scalar value) noexcept {
