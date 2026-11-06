@@ -1614,10 +1614,12 @@ class PhysicsWorld {
   // Whether a touching pair is solid with a one-way collider (the pairs the
   // one-way rule decides)
   [[nodiscard]] bool IsOneWayPair(const TouchingPair& touching) const;
-  // Whether a query sees the collider: a live shape on an active body, in the
-  // filter's mask, and solid unless the filter takes triggers
-  [[nodiscard]] bool IsQueried(const Collider& collider,
-                               QueryFilter filter) const;
+  // Whether a query sees the collider: a live shape on an active body (in
+  // bodies, the body table), in the filter's mask, and solid unless the
+  // filter takes triggers
+  [[nodiscard]] static bool IsQueried(const Collider& collider,
+                                      std::span<const Body> bodies,
+                                      QueryFilter filter);
   // Where the segment from start by delta (end - start) enters the collider
   [[nodiscard]] std::optional<RaycastHit> RaycastCollider(
       const Collider& collider, Vec2f start, Vec2f delta) const;

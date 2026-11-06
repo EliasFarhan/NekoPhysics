@@ -23,27 +23,39 @@ namespace {
 class Checksum {
  public:
   void Add(std::uint32_t word) noexcept {
+    // In a local, stored once: a store to the member each byte would make
+    // the compiler reload what the caller reads next (no type-based alias
+    // analysis with clang-cl or cl)
+    std::uint32_t hash = hash_;
     for (int shift = 0; shift < 32; shift += 8) {
-      hash_ ^= (word >> shift) & 0xFFu;
-      // hash_ * kPrime modulo 2^32, computed in 64 bits so that no unsigned
+      hash ^= (word >> shift) & 0xFFu;
+      // hash * kPrime modulo 2^32, computed in 64 bits so that no unsigned
       // arithmetic wraps around (UBSan's unsigned-integer-overflow check)
-      hash_ = static_cast<std::uint32_t>((std::uint64_t{hash_} * kPrime) &
-                                         0xFFFFFFFFu);
+      hash = static_cast<std::uint32_t>((std::uint64_t{hash} * kPrime) &
+                                        0xFFFFFFFFu);
     }
+    hash_ = hash;
   }
   void Add(Scalar value) noexcept {
     // Through the traits, not the object bytes: with MSVC the sixit float is
     // a 16-byte __m128 whose upper lanes aren't part of the value
     Add(ToBitsWord(value));
   }
+  // The words are read before the first Add: its store to hash_ would
+  // otherwise reload the next field
   void Add(Vec2f value) noexcept {
-    Add(value.x());
-    Add(value.y());
+    const std::uint32_t x = ToBitsWord(value.x());
+    const std::uint32_t y = ToBitsWord(value.y());
+    Add(x);
+    Add(y);
   }
   void Add(Rotation value) noexcept {
-    Add(value.angle().value());
-    Add(value.sin());
-    Add(value.cos());
+    const std::uint32_t angle = ToBitsWord(value.angle().value());
+    const std::uint32_t sin = ToBitsWord(value.sin());
+    const std::uint32_t cos = ToBitsWord(value.cos());
+    Add(angle);
+    Add(sin);
+    Add(cos);
   }
   void Add(bool value) noexcept { Add(static_cast<std::uint32_t>(value)); }
   template <typename E>
@@ -1129,12 +1141,18 @@ NEKO_HOT void PhysicsWorld::ResolveNarrowphase() {
   contacts_.clear();
   contact_pairs_.clear();
   const bool has_joint_filter = UpdateJointFilter();
+  // The tables in locals: without type-based alias analysis (clang-cl, cl),
+  // DetectContact and the push_backs would reload them for every pair. The
+  // narrowphase adds no body or collider. (The pair stays a reference: a
+  // local copy would escape to push_back and live in memory.)
+  const std::span<Collider> colliders{colliders_};
+  const std::span<Body> bodies{bodies_};
   for (const auto& pair : Broadphase().GetPossiblePairs()) {
-    auto& collider1 = colliders_[pair.c1().index()];
-    auto& collider2 = colliders_[pair.c2().index()];
+    auto& collider1 = colliders[pair.c1().index()];
+    auto& collider2 = colliders[pair.c2().index()];
 
-    auto& body1 = bodies_[collider1.body_index.index()];
-    auto& body2 = bodies_[collider2.body_index.index()];
+    auto& body1 = bodies[collider1.body_index.index()];
+    auto& body2 = bodies[collider2.body_index.index()];
     if (!body1.is_active || !body2.is_active) {
       continue;
     }
@@ -1358,45 +1376,44 @@ void PhysicsWorld::Teleport(BodyIndex index, Vec2f position, Radian angle) {
 }
 
 NEKO_HOT void PhysicsWorld::SortNewTouchingPairs() {
-  std::fill(touching_pair_bucket_count_.begin(),
-            touching_pair_bucket_count_.end(), std::uint32_t{0});
-  for (const auto& touching_pair : new_touching_pairs_) {
-    ++touching_pair_bucket_count_[touching_pair.pair.c1().index()];
+  // The arrays in locals: without type-based alias analysis (clang-cl, cl),
+  // each counter store would reload every vector's data pointer and size
+  const std::span<std::uint32_t> bucket_count{touching_pair_bucket_count_};
+  const std::span<std::uint32_t> bucket_start{touching_pair_bucket_start_};
+  const std::span<const TouchingPair> new_pairs{new_touching_pairs_};
+  std::fill(bucket_count.begin(), bucket_count.end(), std::uint32_t{0});
+  for (const auto& touching_pair : new_pairs) {
+    ++bucket_count[touching_pair.pair.c1().index()];
   }
 
   // Exclusive prefix sum: bucketStart[k] is where collider k's pairs begin in
   // the sorted output
   std::uint32_t running_total = 0;
-  for (std::size_t k = 0; k < touching_pair_bucket_count_.size(); ++k) {
-    touching_pair_bucket_start_[k] = running_total;
-    running_total += touching_pair_bucket_count_[k];
+  for (std::size_t k = 0; k < bucket_count.size(); ++k) {
+    bucket_start[k] = running_total;
+    running_total += bucket_count[k];
   }
-  touching_pair_bucket_start_.back() = running_total;
+  bucket_start.back() = running_total;
 
-  sorted_touching_pairs_.resize(new_touching_pairs_.size());
+  sorted_touching_pairs_.resize(new_pairs.size());
+  const std::span<TouchingPair> sorted{sorted_touching_pairs_};
   // Reuse the counts as write cursors, seeded from the bucket starts just
   // computed
-  std::copy(touching_pair_bucket_start_.begin(),
-            touching_pair_bucket_start_.end() - 1,
-            touching_pair_bucket_count_.begin());
-  for (const auto& touching_pair : new_touching_pairs_) {
-    sorted_touching_pairs_
-        [touching_pair_bucket_count_[touching_pair.pair.c1().index()]++] =
-            touching_pair;
+  std::copy(bucket_start.begin(), bucket_start.end() - 1, bucket_count.begin());
+  for (const auto& touching_pair : new_pairs) {
+    sorted[bucket_count[touching_pair.pair.c1().index()]++] = touching_pair;
   }
 
   // Each bucket only holds one collider's contacts (typically a handful):
   // insertion sort by c2 finishes the order
-  for (std::size_t k = 0; k + 1 < touching_pair_bucket_start_.size(); ++k) {
-    if (touching_pair_bucket_start_[k] == touching_pair_bucket_start_[k + 1]) {
+  for (std::size_t k = 0; k + 1 < bucket_start.size(); ++k) {
+    if (bucket_start[k] == bucket_start[k + 1]) {
       continue;
     }
     const auto bucket_begin =
-        sorted_touching_pairs_.begin() +
-        static_cast<std::ptrdiff_t>(touching_pair_bucket_start_[k]);
+        sorted.begin() + static_cast<std::ptrdiff_t>(bucket_start[k]);
     const auto bucket_end =
-        sorted_touching_pairs_.begin() +
-        static_cast<std::ptrdiff_t>(touching_pair_bucket_start_[k + 1]);
+        sorted.begin() + static_cast<std::ptrdiff_t>(bucket_start[k + 1]);
     for (auto it = bucket_begin + 1; it < bucket_end; ++it) {
       const TouchingPair value = *it;
       auto insert_at = it;
@@ -1431,15 +1448,18 @@ NEKO_HOT void PhysicsWorld::NotifyContactChanges() const {
   };
   // Both lists are sorted: merging them gives the events in a deterministic
   // order
+  // The ends in locals: the listener's virtual calls would reload them (the
+  // listener must not change the world, ContactListener)
   auto old_it = touching_pairs_.begin();
   auto new_it = new_touching_pairs_.begin();
-  while (old_it != touching_pairs_.end() ||
-         new_it != new_touching_pairs_.end()) {
-    if (new_it == new_touching_pairs_.end() ||
-        (old_it != touching_pairs_.end() && old_it->pair < new_it->pair)) {
+  const auto old_end = touching_pairs_.end();
+  const auto new_end = new_touching_pairs_.end();
+  while (old_it != old_end || new_it != new_end) {
+    if (new_it == new_end ||
+        (old_it != old_end && old_it->pair < new_it->pair)) {
       exit(*old_it);
       ++old_it;
-    } else if (old_it == touching_pairs_.end() || new_it->pair < old_it->pair) {
+    } else if (old_it == old_end || new_it->pair < old_it->pair) {
       enter(*new_it);
       ++new_it;
     } else {
@@ -1545,43 +1565,43 @@ NEKO_HOT void PhysicsWorld::CacheContactImpulses() {
   // is the same order as a comparison sort, without its ~1000 cycles per
   // entry on the DS. The bucket arrays are SortNewTouchingPairs' scratch,
   // free until it runs after this.
-  std::fill(touching_pair_bucket_count_.begin(),
-            touching_pair_bucket_count_.end(), std::uint32_t{0});
-  for (const auto& pair : contact_pairs_) {
-    ++touching_pair_bucket_count_[pair.c1().index()];
+  // In locals, as in SortNewTouchingPairs
+  const std::span<std::uint32_t> bucket_count{touching_pair_bucket_count_};
+  const std::span<std::uint32_t> bucket_start{touching_pair_bucket_start_};
+  const std::span<const ColliderPair> pairs{contact_pairs_};
+  const std::span<const Contact> contacts{contacts_};
+  std::fill(bucket_count.begin(), bucket_count.end(), std::uint32_t{0});
+  for (const auto& pair : pairs) {
+    ++bucket_count[pair.c1().index()];
   }
   std::uint32_t running_total = 0;
-  for (std::size_t k = 0; k < touching_pair_bucket_count_.size(); ++k) {
-    touching_pair_bucket_start_[k] = running_total;
-    running_total += touching_pair_bucket_count_[k];
+  for (std::size_t k = 0; k < bucket_count.size(); ++k) {
+    bucket_start[k] = running_total;
+    running_total += bucket_count[k];
   }
-  touching_pair_bucket_start_.back() = running_total;
+  bucket_start.back() = running_total;
   // Write cursors, seeded from the bucket starts
-  std::copy(touching_pair_bucket_start_.begin(),
-            touching_pair_bucket_start_.end() - 1,
-            touching_pair_bucket_count_.begin());
-  new_contact_cache_.resize(contacts_.size());
-  for (std::size_t c = 0; c < contacts_.size(); ++c) {
-    const Contact& contact = contacts_[c];
-    CachedContact& entry = new_contact_cache_
-        [touching_pair_bucket_count_[contact_pairs_[c].c1().index()]++];
-    entry.pair = contact_pairs_[c];
+  std::copy(bucket_start.begin(), bucket_start.end() - 1, bucket_count.begin());
+  new_contact_cache_.resize(contacts.size());
+  const std::span<CachedContact> cache{new_contact_cache_};
+  for (std::size_t c = 0; c < contacts.size(); ++c) {
+    const Contact& contact = contacts[c];
+    CachedContact& entry = cache[bucket_count[pairs[c].c1().index()]++];
+    entry.pair = pairs[c];
     entry.point_count = contact.point_count;
     for (std::uint8_t i = 0; i < contact.point_count; ++i) {
       entry.points[i] = {contact.points[i].id, contact.points[i].normal_impulse,
                          contact.points[i].tangent_impulse};
     }
   }
-  for (std::size_t k = 0; k + 1 < touching_pair_bucket_start_.size(); ++k) {
-    if (touching_pair_bucket_start_[k] == touching_pair_bucket_start_[k + 1]) {
+  for (std::size_t k = 0; k + 1 < bucket_start.size(); ++k) {
+    if (bucket_start[k] == bucket_start[k + 1]) {
       continue;
     }
     const auto bucket_begin =
-        new_contact_cache_.begin() +
-        static_cast<std::ptrdiff_t>(touching_pair_bucket_start_[k]);
+        cache.begin() + static_cast<std::ptrdiff_t>(bucket_start[k]);
     const auto bucket_end =
-        new_contact_cache_.begin() +
-        static_cast<std::ptrdiff_t>(touching_pair_bucket_start_[k + 1]);
+        cache.begin() + static_cast<std::ptrdiff_t>(bucket_start[k + 1]);
     for (auto it = bucket_begin + 1; it < bucket_end; ++it) {
       const CachedContact value = *it;
       auto insert_at = it;
@@ -1931,29 +1951,37 @@ NEKO_HOT void PhysicsWorld::UpdateInertia() {
   // collider's mass is computed once, in the first pass, and kept for the
   // second (zero for colliders that don't count).
   collider_mass_cache_.resize(colliders_.size());
-  for (std::size_t i = 0; i < colliders_.size(); ++i) {
-    const Collider& collider = colliders_[i];
+  // The tables in locals: without type-based alias analysis (clang-cl, cl),
+  // each Scalar store would reload every vector's data pointer and size
+  const std::span<const Collider> colliders{colliders_};
+  const std::span<Body> bodies{bodies_};
+  const std::span<ColliderMass> masses{collider_mass_cache_};
+  const std::span<Scalar> areas{body_area_};
+  const std::span<Scalar> unit_inertias{body_unit_inertia_};
+  for (std::size_t i = 0; i < colliders.size(); ++i) {
+    const Collider& collider = colliders[i];
     const bool counts = collider.type != ShapeType::kNone &&
-                        is_computed(bodies_[collider.body_index.index()]);
-    collider_mass_cache_[i] =
+                        is_computed(bodies[collider.body_index.index()]);
+    const ColliderMass mass =
         counts ? GetColliderMass(collider) : ColliderMass{};
+    masses[i] = mass;
     if (counts) {
-      body_area_[collider.body_index.index()] += collider_mass_cache_[i].area;
+      areas[collider.body_index.index()] += mass.area;
     }
   }
-  for (std::size_t i = 0; i < colliders_.size(); ++i) {
-    const ColliderMass& mass = collider_mass_cache_[i];
+  for (std::size_t i = 0; i < colliders.size(); ++i) {
+    const ColliderMass& mass = masses[i];
     if (mass.area != Scalar{0}) {
-      const auto body_index = colliders_[i].body_index.index();
-      body_unit_inertia_[body_index] +=
-          AreaWeighted(mass.unit_inertia, mass.area, body_area_[body_index]);
+      const auto body_index = colliders[i].body_index.index();
+      unit_inertias[body_index] +=
+          AreaWeighted(mass.unit_inertia, mass.area, areas[body_index]);
     }
   }
-  for (std::size_t i = 0; i < bodies_.size(); ++i) {
-    Body& body = bodies_[i];
+  for (std::size_t i = 0; i < bodies.size(); ++i) {
+    Body& body = bodies[i];
     if (is_computed(body)) {
       body.inverse_inertia =
-          InverseInertia(body.inverse_mass, body_unit_inertia_[i]);
+          InverseInertia(body.inverse_mass, unit_inertias[i]);
     } else if (body.inertia_mode == InertiaMode::kFixedRotation) {
       body.inverse_inertia = Scalar{0};
     }
@@ -1978,6 +2006,8 @@ NEKO_HOT void PhysicsWorld::Step() {
   // instead of sinking by one step of gravity and being pushed back.
   auto t_integration_start = StepProfileNow();
   ApplySpringForces();
+  // In a local: each body's stores would reload it
+  const Vec2f world_gravity = config_.gravity;
   for (auto& body : bodies_) {
     if (!body.is_active || body.type != BodyType::kDynamic) {
       continue;
@@ -1985,8 +2015,8 @@ NEKO_HOT void PhysicsWorld::Step() {
     // Gravity is an acceleration: no division by the inverse mass. A scale of
     // 1 (most bodies) skips the multiplication.
     const Vec2f gravity = body.gravity_scale == Scalar{1}
-                              ? config_.gravity
-                              : config_.gravity * body.gravity_scale;
+                              ? world_gravity
+                              : world_gravity * body.gravity_scale;
     body.velocity += (gravity + body.force * body.inverse_mass) * dt;
     // The same for the spin: torque / inertia is the angular acceleration
     if (body.torque != Scalar{0}) {
@@ -2040,40 +2070,53 @@ void PhysicsWorld::SolveBullets() {
   // finds the contact (touching counts) without pushing it out
   const Scalar depth =
       Max(DivideBy<2>(config_.penetration_slop), Scalar{1} / Scalar{1024});
+  // The helpers below take the world's tables as spans, which the hot loops
+  // keep in locals (see for_each_candidate)
+  struct ShapeTables {
+    std::span<const CircleCollider> circles;
+    std::span<const AabbCollider> aabbs;
+    std::span<const OrientedBoxCollider> oriented_boxes;
+  };
+  const auto shape_tables = [this] {
+    return ShapeTables{circles_, aabbs_, oriented_boxes_};
+  };
   // A collider's shape with its body at position, turned by rotation
-  const auto swept_shape = [this](const Collider& collider, Vec2f position,
-                                  const Rotation& rotation) {
+  const auto swept_shape = [](const ShapeTables& shapes,
+                              const Collider& collider, Vec2f position,
+                              const Rotation& rotation) {
     const Vec2f center = collider.offset == Vec2f::Zero()
                              ? position
                              : position + rotation.Rotate(collider.offset);
     switch (collider.type) {
       case ShapeType::kCircle:
         return SweptShape{{center, Vec2f::Right(), Vec2f::Up(), Vec2f::Zero()},
-                          circles_[collider.shape_index.index()].radius,
+                          shapes.circles[collider.shape_index.index()].radius,
                           true};
       case ShapeType::kAabb:
-        return SweptShape{{center, Vec2f::Right(), Vec2f::Up(),
-                           aabbs_[collider.shape_index.index()].half_size},
-                          Scalar{0},
-                          false};
+        return SweptShape{
+            {center, Vec2f::Right(), Vec2f::Up(),
+             shapes.aabbs[collider.shape_index.index()].half_size},
+            Scalar{0},
+            false};
       default:
         return SweptShape{
             {center, rotation.x_axis(), rotation.y_axis(),
-             oriented_boxes_[collider.shape_index.index()].half_size},
+             shapes.oriented_boxes[collider.shape_index.index()].half_size},
             Scalar{0},
             false};
     }
   };
-  // How far a body moved in this step's integration
-  const auto displacement_of = [dt](const Body& body) {
+  // How far a body moved in this step's integration (dt)
+  const auto displacement_of = [](const Body& body, Scalar step_dt) {
     return body.is_active && (body.type == BodyType::kDynamic ||
                               body.type == BodyType::kKinematic)
-               ? body.velocity * dt
+               ? body.velocity * step_dt
                : Vec2f::Zero();
   };
-  const auto is_live = [this](const Collider& collider) {
+  const auto is_live = [](std::span<const Body> bodies,
+                          const Collider& collider) {
     return collider.type != ShapeType::kNone && collider.is_enabled &&
-           bodies_[collider.body_index.index()].is_active;
+           bodies[collider.body_index.index()].is_active;
   };
   // Smallest half size of a shape (a circle's radius)
   const auto extent_of = [](const SweptShape& shape) {
@@ -2082,24 +2125,31 @@ void PhysicsWorld::SolveBullets() {
                : Min(shape.box.half_size.x(), shape.box.half_size.y());
   };
 
-  for (std::size_t b = 0; b < bodies_.size(); ++b) {
-    Body& bullet = bodies_[b];
-    if (!is_bullet(bullet)) {
-      continue;
+  // The first bullet from index from on (bodies_.size() if none): a scan
+  // without calls, over a span, so the table isn't reloaded for every body
+  const auto next_bullet = [this, &is_bullet](std::size_t from) {
+    const std::span<const Body> bodies{bodies_};
+    while (from < bodies.size() && !is_bullet(bodies[from])) {
+      ++from;
     }
+    return from;
+  };
+  for (std::size_t b = next_bullet(0); b < bodies_.size();
+       b = next_bullet(b + 1)) {
+    Body& bullet = bodies_[b];
     const BodyIndex bullet_index{static_cast<Index>(b)};
     // Steps shorter than a quarter of the smallest size overlap anything on
     // the way (Box2D's rule)
     std::optional<Scalar> min_extent;
     for (const Collider& collider : colliders_) {
-      if (collider.body_index != bullet_index || !is_live(collider)) {
+      if (collider.body_index != bullet_index || !is_live(bodies_, collider)) {
         continue;
       }
-      const Scalar extent =
-          extent_of(swept_shape(collider, Vec2f::Zero(), Rotation{}));
+      const Scalar extent = extent_of(
+          swept_shape(shape_tables(), collider, Vec2f::Zero(), Rotation{}));
       min_extent = min_extent.has_value() ? Min(*min_extent, extent) : extent;
     }
-    const Vec2f displacement = displacement_of(bullet);
+    const Vec2f displacement = displacement_of(bullet, dt);
     if (!min_extent.has_value() ||
         CompareLength(displacement, DivideBy<2>(*min_extent)) <= 0) {
       continue;
@@ -2111,33 +2161,58 @@ void PhysicsWorld::SolveBullets() {
     // whose swept bounds meet. The sweep is relative: the other shape
     // (target) stays at its end place and the bullet's moves from
     // moving_start by delta, the difference of the two displacements.
-    const auto for_each_candidate = [&](auto accept, auto visit) {
-      for (Collider& moving : colliders_) {
-        if (moving.body_index != bullet_index || !is_live(moving)) {
+    // accept_pair(moving, other, other_body) says whether a pair counts.
+    const auto for_each_candidate = [&](auto accept_pair, auto visit) {
+      // What the loops read, in locals: visit calls out (SweepShapes,
+      // DetectContact...), and without type-based alias analysis (clang-cl,
+      // cl) every call or store would make the compiler reload the captures,
+      // the accept closure (passed by address on Win64) and the world's
+      // tables for the next collider. Nothing in accept_pair or visit adds
+      // or removes a body, collider or shape, so the spans stay valid.
+      const auto accept = accept_pair;
+      const std::span<Collider> colliders{colliders_};
+      const std::span<const Body> bodies{bodies_};
+      const ShapeTables shapes = shape_tables();
+      const BodyIndex bullet_id = bullet_index;
+      const Vec2f bullet_end = end;
+      const Rotation bullet_rotation = bullet.rotation;
+      const Vec2f bullet_displacement = displacement;
+      const Scalar step_dt = dt;
+      for (Collider& moving : colliders) {
+        if (moving.body_index != bullet_id || !is_live(bodies, moving)) {
           continue;
         }
-        const SweptShape moving_end = swept_shape(moving, end, bullet.rotation);
+        const SweptShape moving_end =
+            swept_shape(shapes, moving, bullet_end, bullet_rotation);
         // Each collider by its own size: a thin sensor of the body doesn't
         // make its large solid box swept, nor the other way around
-        if (CompareLength(displacement, DivideBy<2>(extent_of(moving_end))) <=
-            0) {
+        if (CompareLength(bullet_displacement,
+                          DivideBy<2>(extent_of(moving_end))) <= 0) {
           continue;
         }
         const Aabbf moving_end_box = Bounds(moving_end);
-        for (Collider& other : colliders_) {
-          if (other.body_index == bullet_index || !is_live(other) ||
-              !ShouldCollide(moving, other) || !accept(moving, other)) {
+        const Vec2f moving_end_center = moving_end.box.center;
+        // What the filters read of moving, in a copy (nothing changes it
+        // here): through the reference, visit's calls would reload it
+        const Collider moving_copy = moving;
+        for (Collider& other : colliders) {
+          if (other.body_index == bullet_id || !is_live(bodies, other) ||
+              !ShouldCollide(moving_copy, other)) {
             continue;
           }
-          const Body& other_body = bodies_[other.body_index.index()];
-          const Vec2f delta = displacement - displacement_of(other_body);
-          const SweptShape target =
-              swept_shape(other, other_body.position, other_body.rotation);
+          const Body& other_body = bodies[other.body_index.index()];
+          if (!accept(moving_copy, other, other_body)) {
+            continue;
+          }
+          const Vec2f delta =
+              bullet_displacement - displacement_of(other_body, step_dt);
+          const SweptShape target = swept_shape(
+              shapes, other, other_body.position, other_body.rotation);
           if (!Intersect(Swept(moving_end_box, -delta), Bounds(target))) {
             continue;
           }
           SweptShape moving_start = moving_end;
-          moving_start.box.center = moving_end.box.center - delta;
+          moving_start.box.center = moving_end_center - delta;
           visit(moving, other, moving_start, delta, target);
         }
       }
@@ -2152,15 +2227,21 @@ void PhysicsWorld::SolveBullets() {
       ColliderIndex moving;
     };
     std::optional<Impact> impact;
+    // In the accept closure's copy: IsPassing would reload the vector after
+    // every call
+    const std::span<const ColliderPair> passing_pairs{passing_pairs_};
     for_each_candidate(
-        [this, has_joint_filter](const Collider& moving,
-                                 const Collider& other) {
-          const BodyType type = bodies_[other.body_index.index()].type;
+        [this, has_joint_filter, passing_pairs](const Collider& moving,
+                                                const Collider& other,
+                                                const Body& other_body) {
+          const BodyType type = other_body.type;
           return !moving.is_trigger && !other.is_trigger &&
                  (type == BodyType::kStatic || type == BodyType::kKinematic) &&
                  !(has_joint_filter &&
                    AreJointFiltered(moving.body_index, other.body_index)) &&
-                 !IsPassing({moving.collider_index, other.collider_index});
+                 !std::binary_search(
+                     passing_pairs.begin(), passing_pairs.end(),
+                     ColliderPair{moving.collider_index, other.collider_index});
         },
         [&](const Collider& moving, const Collider& other,
             const SweptShape& moving_start, Vec2f delta,
@@ -2221,7 +2302,8 @@ void PhysicsWorld::SolveBullets() {
     };
     bullet_trigger_hits_.clear();
     for_each_candidate(
-        [](const Collider& moving, const Collider& other) {
+        [](const Collider& moving, const Collider& other,
+           const Body& /*other_body*/) {
           return moving.is_trigger || other.is_trigger;
         },
         [&](Collider& moving, Collider& other, const SweptShape& moving_start,
@@ -2333,9 +2415,9 @@ NEKO_HOT Aabbf PhysicsWorld::GetAabb(const Collider& collider) const {
 }
 
 bool PhysicsWorld::IsQueried(const Collider& collider,
-                             QueryFilter filter) const {
+                             std::span<const Body> bodies, QueryFilter filter) {
   return collider.type != ShapeType::kNone && collider.is_enabled &&
-         bodies_[collider.body_index.index()].is_active &&
+         bodies[collider.body_index.index()].is_active &&
          (collider.category & filter.mask) != 0 &&
          (filter.include_triggers || !collider.is_trigger);
 }
@@ -2344,39 +2426,49 @@ std::size_t PhysicsWorld::OverlapCircle(Vec2f center, Scalar radius,
                                         std::span<ColliderIndex> hits,
                                         QueryFilter filter) const {
   const Circlef query{center, radius};
+  // The tables and the output in locals: without type-based alias
+  // analysis (clang-cl, cl), each store to hits would reload every
+  // vector's data pointer and the span itself for the next collider
+  const std::span<const Collider> colliders{colliders_};
+  const std::span<const Body> bodies{bodies_};
+  const std::span<const CircleCollider> circles{circles_};
+  const std::span<const AabbCollider> aabbs{aabbs_};
+  const std::span<const OrientedBoxCollider> oriented_boxes{oriented_boxes_};
+  ColliderIndex* const out = hits.data();
+  const std::size_t capacity = hits.size();
   std::size_t count = 0;
-  for (const Collider& collider : colliders_) {
-    if (!IsQueried(collider, filter)) {
+  for (const Collider& collider : colliders) {
+    if (!IsQueried(collider, bodies, filter)) {
       continue;
     }
-    const Body& body = bodies_[collider.body_index.index()];
+    const Body& body = bodies[collider.body_index.index()];
     const Vec2f shape_center = WorldCenter(body, collider);
     bool overlaps = false;
     switch (collider.type) {
       case ShapeType::kCircle:
         overlaps = Intersect(
             query, Circlef{shape_center,
-                           circles_[collider.shape_index.index()].radius});
+                           circles[collider.shape_index.index()].radius});
         break;
       case ShapeType::kAabb:
         overlaps = Intersect(
             query,
             Aabbf::FromCenter(shape_center,
-                              aabbs_[collider.shape_index.index()].half_size));
+                              aabbs[collider.shape_index.index()].half_size));
         break;
       case ShapeType::kOrientedBox:
         overlaps = CollideBoxCircle(
             BoxShape{shape_center, body.rotation.x_axis(),
                      body.rotation.y_axis(),
-                     oriented_boxes_[collider.shape_index.index()].half_size},
+                     oriented_boxes[collider.shape_index.index()].half_size},
             center, radius, nullptr);
         break;
       default:
         break;
     }
     if (overlaps) {
-      if (count < hits.size()) {
-        hits[count] = collider.collider_index;
+      if (count < capacity) {
+        out[count] = collider.collider_index;
       }
       ++count;
     }
@@ -2389,40 +2481,48 @@ std::size_t PhysicsWorld::OverlapAabb(const Aabbf& box,
                                       QueryFilter filter) const {
   const BoxShape query{box.GetCenter(), Vec2f::Right(), Vec2f::Up(),
                        box.GetHalfSize()};
+  // In locals, as in OverlapCircle
+  const std::span<const Collider> colliders{colliders_};
+  const std::span<const Body> bodies{bodies_};
+  const std::span<const CircleCollider> circles{circles_};
+  const std::span<const AabbCollider> aabbs{aabbs_};
+  const std::span<const OrientedBoxCollider> oriented_boxes{oriented_boxes_};
+  ColliderIndex* const out = hits.data();
+  const std::size_t capacity = hits.size();
   std::size_t count = 0;
-  for (const Collider& collider : colliders_) {
-    if (!IsQueried(collider, filter)) {
+  for (const Collider& collider : colliders) {
+    if (!IsQueried(collider, bodies, filter)) {
       continue;
     }
-    const Body& body = bodies_[collider.body_index.index()];
+    const Body& body = bodies[collider.body_index.index()];
     const Vec2f shape_center = WorldCenter(body, collider);
     bool overlaps = false;
     switch (collider.type) {
       case ShapeType::kCircle:
         overlaps = Intersect(
             box, Circlef{shape_center,
-                         circles_[collider.shape_index.index()].radius});
+                         circles[collider.shape_index.index()].radius});
         break;
       case ShapeType::kAabb:
         overlaps = Intersect(
             box,
             Aabbf::FromCenter(shape_center,
-                              aabbs_[collider.shape_index.index()].half_size));
+                              aabbs[collider.shape_index.index()].half_size));
         break;
       case ShapeType::kOrientedBox:
         overlaps = CollideBoxes(
             query,
             BoxShape{shape_center, body.rotation.x_axis(),
                      body.rotation.y_axis(),
-                     oriented_boxes_[collider.shape_index.index()].half_size},
+                     oriented_boxes[collider.shape_index.index()].half_size},
             nullptr);
         break;
       default:
         break;
     }
     if (overlaps) {
-      if (count < hits.size()) {
-        hits[count] = collider.collider_index;
+      if (count < capacity) {
+        out[count] = collider.collider_index;
       }
       ++count;
     }
@@ -2506,9 +2606,12 @@ std::size_t PhysicsWorld::Raycast(Vec2f start, Vec2f end,
   const Aabbf segment_box{
       Vec2f{Min(start.x(), end.x()), Min(start.y(), end.y())},
       Vec2f{Max(start.x(), end.x()), Max(start.y(), end.y())}};
+  // The tables in locals: the stores to hits would reload them otherwise
+  const std::span<const Collider> colliders{colliders_};
+  const std::span<const Body> bodies{bodies_};
   std::size_t count = 0;
-  for (const Collider& collider : colliders_) {
-    if (!IsQueried(collider, filter) ||
+  for (const Collider& collider : colliders) {
+    if (!IsQueried(collider, bodies, filter) ||
         !Intersect(segment_box, GetAabb(collider))) {
       continue;
     }
@@ -2550,40 +2653,48 @@ NEKO_HOT void PhysicsWorld::ResolveBroadphase() {
   broadphase.Clear();
   collider_aabb_cache_.clear();
 
-  const auto is_inserted = [this](const Collider& collider) {
+  // The tables in locals: the cache's stores and the broadphase's virtual
+  // calls would reload the vectors' data pointers for every collider
+  const std::span<const Collider> colliders{colliders_};
+  const std::span<const Body> bodies{bodies_};
+  const auto is_inserted = [bodies](const Collider& collider) {
     return collider.type != ShapeType::kNone && collider.is_enabled &&
-           bodies_[collider.body_index.index()].is_active;
+           bodies[collider.body_index.index()].is_active;
   };
   // World box from the collider extents, starting from the first one (no
   // infinite bounds to overflow). Each Aabbf is computed once here and cached,
   // since a BSH may need SetWorldAabb called before any Insert.
+  // (Its corners are locals, the box is made at the end: SetWorldAabb takes
+  // it by reference, which would keep it in memory, reloaded after every
+  // push_back.)
   bool has_collider = false;
-  Aabbf world_box{};
-  for (const auto& collider : colliders_) {
+  Vec2f world_min{};
+  Vec2f world_max{};
+  for (const auto& collider : colliders) {
     if (!is_inserted(collider)) {
       continue;
     }
     const auto aabb = GetAabb(collider);
     collider_aabb_cache_.push_back(aabb);
     if (!has_collider) {
-      world_box = aabb;
+      world_min = aabb.min_bound();
+      world_max = aabb.max_bound();
       has_collider = true;
       continue;
     }
-    world_box.set_min_bound(
-        {Min(world_box.min_bound().x(), aabb.min_bound().x()),
-         Min(world_box.min_bound().y(), aabb.min_bound().y())});
-    world_box.set_max_bound(
-        {Max(world_box.max_bound().x(), aabb.max_bound().x()),
-         Max(world_box.max_bound().y(), aabb.max_bound().y())});
+    world_min = {Min(world_min.x(), aabb.min_bound().x()),
+                 Min(world_min.y(), aabb.min_bound().y())};
+    world_max = {Max(world_max.x(), aabb.max_bound().x()),
+                 Max(world_max.y(), aabb.max_bound().y())};
   }
   if (has_collider) {
-    broadphase.SetWorldAabb(world_box);
+    broadphase.SetWorldAabb(Aabbf{world_min, world_max});
+    // Complete now: a span
+    const std::span<const Aabbf> aabbs{collider_aabb_cache_};
     std::size_t cache_index = 0;
-    for (const auto& collider : colliders_) {
+    for (const auto& collider : colliders) {
       if (is_inserted(collider)) {
-        broadphase.Insert(
-            {collider_aabb_cache_[cache_index], collider.collider_index});
+        broadphase.Insert({aabbs[cache_index], collider.collider_index});
         ++cache_index;
       }
     }
