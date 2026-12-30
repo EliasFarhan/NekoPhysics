@@ -48,7 +48,7 @@ static_assert(std::is_trivially_copyable_v<BodyIndex>);
 /// is full.
 ///
 /// It is a default-constructed @ref BodyIndex.
-constexpr auto kInvalidBodyIndex = BodyIndex{};
+inline constexpr auto kInvalidBodyIndex = BodyIndex{};
 
 /// Strongly typed index of a shape (@ref CircleCollider or
 /// @ref AabbCollider) in a @ref PhysicsWorld.
@@ -82,7 +82,7 @@ static_assert(std::is_trivially_copyable_v<ShapeIndex>);
 /// Invalid shape index, the shape index of an unused @ref Collider slot.
 ///
 /// It is a default-constructed @ref ShapeIndex.
-constexpr auto kInvalidShapeIndex = ShapeIndex{};
+inline constexpr auto kInvalidShapeIndex = ShapeIndex{};
 
 /// Kind of shape a @ref Collider uses.
 enum class ShapeType : std::uint8_t {
@@ -127,7 +127,7 @@ static_assert(std::is_trivially_copyable_v<ColliderIndex>);
 /// and @ref PhysicsWorld::AddAabbCollider when the world is full.
 ///
 /// It is a default-constructed @ref ColliderIndex.
-constexpr auto kInvalidColliderIndex = ColliderIndex{};
+inline constexpr auto kInvalidColliderIndex = ColliderIndex{};
 
 /// Strongly typed index of a @ref DistanceJoint in a @ref PhysicsWorld.
 ///
@@ -161,7 +161,7 @@ static_assert(std::is_trivially_copyable_v<JointIndex>);
 /// the world is full.
 ///
 /// It is a default-constructed @ref JointIndex.
-constexpr auto kInvalidJointIndex = JointIndex{};
+inline constexpr auto kInvalidJointIndex = JointIndex{};
 
 /// Strongly typed index of a @ref RevoluteJoint in a @ref PhysicsWorld.
 ///
@@ -198,7 +198,7 @@ static_assert(std::is_trivially_copyable_v<RevoluteJointIndex>);
 /// @ref PhysicsWorld::AddRevoluteJoint when the world is full.
 ///
 /// It is a default-constructed @ref RevoluteJointIndex.
-constexpr auto kInvalidRevoluteJointIndex = RevoluteJointIndex{};
+inline constexpr auto kInvalidRevoluteJointIndex = RevoluteJointIndex{};
 
 /// Unordered pair of colliders, stored with `c1 < c2` so that it can be
 /// compared and sorted.
