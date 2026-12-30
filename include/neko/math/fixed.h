@@ -354,8 +354,10 @@ using Fixed8 = Fixed<std::int8_t, 6, std::int16_t>;
 
 // Standard library interface names
 // NOLINTBEGIN(readability-identifier-naming)
+namespace std {
+
 template <typename T, T Exp, typename MulT>
-class std::numeric_limits<neko::Fixed<T, Exp, MulT>> {
+class numeric_limits<neko::Fixed<T, Exp, MulT>> {
   using Fixed = neko::Fixed<T, Exp, MulT>;
 
  public:
@@ -388,6 +390,8 @@ class std::numeric_limits<neko::Fixed<T, Exp, MulT>> {
     return Fixed{0.5f};
   }
 };
+
+}  // namespace std
 // NOLINTEND(readability-identifier-naming)
 
 #endif  // NEKO_MATH_FIXED_H_
